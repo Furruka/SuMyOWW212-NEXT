@@ -20,6 +20,7 @@ import com.sumy.oww212.ui.theme.ColorMode
 import com.sumy.oww212.ui.theme.LocalColorMode
 import com.sumy.oww212.ui.theme.SuMyOWW212Theme
 import com.sumy.oww212.ui.util.LatestVersionInfo
+import com.sumy.oww212.ui.viewmodel.RootOperationUiState
 import com.materialkolor.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
 import java.util.concurrent.atomic.AtomicBoolean
@@ -91,8 +92,26 @@ class HomePermissionCardTest {
                         uiMode = mode,
                     ) {
                         when (mode) {
-                            UiMode.Miuix -> HomePagerMiuix(state, permissions, actions, 0.dp)
-                            UiMode.Material -> HomePagerMaterial(state, permissions, actions, 0.dp)
+                            UiMode.Miuix -> HomePagerMiuix(
+                                state = state,
+                                permissionState = permissions,
+                                rootOperationUi = RootOperationUiState(),
+                                onStartRoot = {},
+                                onShowRootMessage = {},
+                                onDismissRootDialog = {},
+                                actions = actions,
+                                bottomInnerPadding = 0.dp,
+                            )
+                            UiMode.Material -> HomePagerMaterial(
+                                state = state,
+                                permissionState = permissions,
+                                rootOperationUi = RootOperationUiState(),
+                                onStartRoot = {},
+                                onShowRootMessage = {},
+                                onDismissRootMessage = {},
+                                actions = actions,
+                                bottomInnerPadding = 0.dp,
+                            )
                         }
                     }
                 }

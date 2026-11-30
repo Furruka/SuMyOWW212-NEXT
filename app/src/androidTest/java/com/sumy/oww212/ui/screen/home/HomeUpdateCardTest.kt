@@ -28,6 +28,7 @@ import com.sumy.oww212.ui.theme.ColorMode
 import com.sumy.oww212.ui.theme.LocalColorMode
 import com.sumy.oww212.ui.theme.SuMyOWW212Theme
 import com.sumy.oww212.ui.util.LatestVersionInfo
+import com.sumy.oww212.ui.viewmodel.RootOperationUiState
 import com.materialkolor.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
 import java.util.concurrent.CopyOnWriteArrayList
@@ -197,8 +198,26 @@ class HomeUpdateCardTest {
                     ) {
                         val actions = HomeActions({}, { openedUrls.add(it) })
                         when (mode) {
-                            UiMode.Miuix -> HomePagerMiuix(state.value, PermissionState(), actions, 0.dp)
-                            UiMode.Material -> HomePagerMaterial(state.value, PermissionState(), actions, 0.dp)
+                            UiMode.Miuix -> HomePagerMiuix(
+                                state = state.value,
+                                permissionState = PermissionState(),
+                                rootOperationUi = RootOperationUiState(),
+                                onStartRoot = {},
+                                onShowRootMessage = {},
+                                onDismissRootDialog = {},
+                                actions = actions,
+                                bottomInnerPadding = 0.dp,
+                            )
+                            UiMode.Material -> HomePagerMaterial(
+                                state = state.value,
+                                permissionState = PermissionState(),
+                                rootOperationUi = RootOperationUiState(),
+                                onStartRoot = {},
+                                onShowRootMessage = {},
+                                onDismissRootMessage = {},
+                                actions = actions,
+                                bottomInnerPadding = 0.dp,
+                            )
                         }
                     }
                 }
