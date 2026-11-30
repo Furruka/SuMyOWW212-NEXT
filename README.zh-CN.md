@@ -61,4 +61,4 @@ Manifest 声明了 MANAGE_EXTERNAL_STORAGE、QUERY_ALL_PACKAGES、WRITE_SECURE_S
 
 ## 发布版本
 
-已发布的 APK 和发行说明见 https://github.com/Furruka/SuMyOWW212/releases。
+已发布的 APK 和发行说明见 https://github.com/Furruka/SuMyOWW212-NEXT/releases。

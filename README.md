@@ -61,4 +61,4 @@ The project is distributed under the GNU General Public License v3.0. The device
 
 ## Releases
 
-Published builds and release notes are available from https://github.com/Furruka/SuMyOWW212/releases.
+Published builds and release notes are available from https://github.com/Furruka/SuMyOWW212-NEXT/releases.

@@ -5,40 +5,38 @@ import okhttp3.Request
 
 fun checkNewVersion(): LatestVersionInfo {
     if (!isNetworkAvailable(sumyApp)) return LatestVersionInfo()
-    val url = "https://api.github.com/repos/Furruka/SuMyOWW212/releases/latest"
-    // default null value if failed
+    val url = "https://api.github.com/repos/Furruka/SuMyOWW212-NEXT/releases?per_page=20"
     val defaultValue = LatestVersionInfo()
     runCatching {
         sumyApp.okhttpClient.newCall(Request.Builder().url(url).build()).execute()
             .use { response ->
-                if (!response.isSuccessful) {
-                    return defaultValue
-                }
-                val body = response.body.string()
-                val json = org.json.JSONObject(body)
-                val changelog = json.optString("body")
-
-                val assets = json.getJSONArray("assets")
-                for (i in 0 until assets.length()) {
-                    val asset = assets.getJSONObject(i)
-                    val name = asset.getString("name")
-                    if (!name.endsWith(".apk")) {
-                        continue
+                if (!response.isSuccessful) return defaultValue
+                val body = response.body?.string() ?: return defaultValue
+                val releases = org.json.JSONArray(body)
+                val candidates = buildList {
+                    for (i in 0 until releases.length()) {
+                        val release = runCatching { releases.getJSONObject(i) }.getOrNull() ?: continue
+                        val assets = runCatching { release.getJSONArray("assets") }.getOrNull() ?: continue
+                        val releaseAssets = buildList {
+                            for (j in 0 until assets.length()) {
+                                val asset = runCatching { assets.getJSONObject(j) }.getOrNull() ?: continue
+                                val name = runCatching { asset.getString("name") }.getOrNull() ?: continue
+                                val downloadUrl = runCatching {
+                                    asset.getString("browser_download_url")
+                                }.getOrNull() ?: continue
+                                add(ReleaseAsset(name = name, downloadUrl = downloadUrl))
+                            }
+                        }
+                        add(
+                            ReleaseCandidate(
+                                draft = release.optBoolean("draft", false),
+                                changelog = release.optString("body"),
+                                assets = releaseAssets,
+                            ),
+                        )
                     }
-
-                    val regex = Regex("v(.+?)_(\\d+)-")
-                    val matchResult = regex.find(name) ?: continue
-                    matchResult.groupValues[1]
-                    val versionCode = matchResult.groupValues[2].toInt()
-                    val downloadUrl = asset.getString("browser_download_url")
-
-                    return LatestVersionInfo(
-                        versionCode,
-                        downloadUrl,
-                        changelog
-                    )
                 }
-
+                return latestApkRelease(candidates)
             }
     }
     return defaultValue
