@@ -1,0 +1,38 @@
+# Gradle and Android build output
+.gradle/
+.kotlin/
+build/
+app/build/
+.cxx/
+
+# IDE and local machine files
+.idea/
+*.iml
+.DS_Store
+local.properties
+captures/
+
+# Signing material and local secrets
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+signing.properties
+
+# Generated packages and diagnostics
+*.apk
+!app/src/main/assets/dfroot.apk
+*.aab
+*.apks
+*.log
+*.dump
+*.trace
+*.hprof
+*.pyc
+__pycache__/
+
+# Temporary release directories
+release/
+out/
