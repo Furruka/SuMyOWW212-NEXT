@@ -3,6 +3,7 @@ package com.sumy.oww212.data.repository
 interface SettingsRepository {
     var uiMode: String
     var checkUpdate: Boolean
+    var updateProxy: String
     var themeMode: Int
     var miuixMonet: Boolean
     var keyColor: Int

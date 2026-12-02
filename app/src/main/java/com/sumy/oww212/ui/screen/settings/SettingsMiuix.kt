@@ -111,6 +111,23 @@ fun SettingPagerMiuix(
                             checked = uiState.checkUpdate,
                             onCheckedChange = actions.onSetCheckUpdate
                         )
+                        if (uiState.checkUpdate) {
+                            val proxyOptions = listOf(
+                                "直连 (Direct)" to "",
+                                "ghproxy.net (推荐)" to "https://ghproxy.net/",
+                                "mirror.ghproxy.com" to "https://mirror.ghproxy.com/"
+                            )
+                            val currentIdx = proxyOptions.indexOfFirst { it.second == uiState.updateProxy }.coerceAtLeast(0)
+                            OverlayDropdownPreference(
+                                title = "更新代理",
+                                summary = "GitHub 接口加速，国内网络建议开启",
+                                items = proxyOptions.map { it.first },
+                                selectedIndex = currentIdx,
+                                onSelectedIndexChange = { idx ->
+                                    actions.onSetUpdateProxy(proxyOptions.getOrNull(idx)?.second ?: "")
+                                }
+                            )
+                        }
                     }
 
                     Card(

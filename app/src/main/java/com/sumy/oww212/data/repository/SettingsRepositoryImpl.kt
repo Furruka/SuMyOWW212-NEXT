@@ -21,6 +21,10 @@ class SettingsRepositoryImpl : SettingsRepository {
         get() = prefs.getBoolean("check_update", true)
         set(value) = prefs.edit { putBoolean("check_update", value) }
 
+    override var updateProxy: String
+        get() = prefs.getString("update_proxy", "") ?: ""
+        set(value) = prefs.edit { putString("update_proxy", value) }
+
     override var themeMode: Int
         get() = prefs.getInt("color_mode", 0)
         set(value) = prefs.edit { putInt("color_mode", value) }

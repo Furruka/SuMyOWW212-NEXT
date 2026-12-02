@@ -77,14 +77,36 @@ fun SettingPagerMaterial(
             Spacer(modifier = Modifier.height(8.dp))
             SegmentedColumn(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                content = listOf {
-                    SegmentedSwitchItem(
-                        icon = Icons.Filled.Update,
-                        title = stringResource(id = R.string.settings_check_update),
-                        summary = stringResource(id = R.string.settings_check_update_summary),
-                        checked = uiState.checkUpdate,
-                        onCheckedChange = actions.onSetCheckUpdate
-                    )
+                content = buildList {
+                    add {
+                        SegmentedSwitchItem(
+                            icon = Icons.Filled.Update,
+                            title = stringResource(id = R.string.settings_check_update),
+                            summary = stringResource(id = R.string.settings_check_update_summary),
+                            checked = uiState.checkUpdate,
+                            onCheckedChange = actions.onSetCheckUpdate
+                        )
+                    }
+                    if (uiState.checkUpdate) {
+                        val proxyOptions = listOf(
+                            "直连 (Direct)" to "",
+                            "ghproxy.net (推荐)" to "https://ghproxy.net/",
+                            "mirror.ghproxy.com" to "https://mirror.ghproxy.com/"
+                        )
+                        val currentIdx = proxyOptions.indexOfFirst { it.second == uiState.updateProxy }.coerceAtLeast(0)
+                        add {
+                            SegmentedDropdownItem(
+                                icon = Icons.Filled.Update,
+                                title = "更新代理",
+                                summary = "GitHub 接口加速，国内网络建议开启",
+                                items = proxyOptions.map { it.first },
+                                selectedIndex = currentIdx,
+                                onSelectedIndexChange = { idx ->
+                                    actions.onSetUpdateProxy(proxyOptions.getOrNull(idx)?.second ?: "")
+                                }
+                            )
+                        }
+                    }
                 }
             )
 
