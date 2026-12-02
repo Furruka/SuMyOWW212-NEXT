@@ -36,3 +36,5 @@ __pycache__/
 # Temporary release directories
 release/
 out/
+.tools/
+dist/
