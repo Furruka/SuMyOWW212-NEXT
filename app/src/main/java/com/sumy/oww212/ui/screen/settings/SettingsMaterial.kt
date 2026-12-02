@@ -101,7 +101,7 @@ fun SettingPagerMaterial(
                                 summary = "GitHub 接口加速，国内网络建议开启",
                                 items = proxyOptions.map { it.first },
                                 selectedIndex = currentIdx,
-                                onSelectedIndexChange = { idx ->
+                                onItemSelected = { idx ->
                                     actions.onSetUpdateProxy(proxyOptions.getOrNull(idx)?.second ?: "")
                                 }
                             )
