@@ -137,6 +137,7 @@ fun HomePagerMiuix(
         }
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
+        val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
         CveRootDialog(
             show = showCve,
             probe = probe,
@@ -153,6 +154,7 @@ fun HomePagerMiuix(
                 }
             },
             onEscalate = {
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                 showCve = false
                 onStartRoot()
             },

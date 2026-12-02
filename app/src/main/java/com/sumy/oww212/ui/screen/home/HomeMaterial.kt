@@ -84,6 +84,7 @@ fun HomePagerMaterial(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
 
     rootOperationUi.errorMessage?.let { msg ->
         AppAlertDialog(
@@ -115,6 +116,7 @@ fun HomePagerMaterial(
                 busy = rootOperationUi.busy,
                 progress = rootOperationUi.progress,
                 onClick = {
+                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                     if (RootStatusRepo.state.value.ready) scope.launch { RootStatusRepo.refresh() }
                     else if (RebootGuard.isRebootRequired(ctx)) onShowRootMessage("上次操作已提示需要重启；请先重启手表再提权。")
                     else onStartRoot()

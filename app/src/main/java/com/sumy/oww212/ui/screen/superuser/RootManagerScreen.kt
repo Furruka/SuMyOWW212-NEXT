@@ -63,6 +63,7 @@ fun RootManagerPager(
 ) {
     val ctx = LocalContext.current
     val uiMode = LocalUiMode.current
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     val rootSession = remember {
         RootStatusRepo.state.map { it.ready to it.rshPid }.distinctUntilChanged()
     }
@@ -256,7 +257,10 @@ fun RootManagerPager(
                                     packageName = app.packageName,
                                     checked = app.uid in granted,
                                     uiMode = uiMode,
-                                    onCheckedChange = { checked -> pageViewModel.setGranted(app.uid, checked) },
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        pageViewModel.setGranted(app.uid, checked)
+                                    },
                                 )
                             }
                         }
