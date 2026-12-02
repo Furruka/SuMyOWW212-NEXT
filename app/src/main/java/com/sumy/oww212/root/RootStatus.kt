@@ -27,6 +27,7 @@ data class RootStatus(
     val moduleLoaded: Boolean = false,
     val rshAlive: Boolean = false,
     val rshPid: String = "",
+    val daemonRunning: Boolean = false,
     val transport: String = "",
     val err: String = "",
 ) {
@@ -44,6 +45,8 @@ object RootStatusRepo {
     private var job: Job? = null
     private val refreshMutex = Mutex()
     @Volatile private var refreshGeneration = 0L
+    private val daemonKeepAliveScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    @Volatile private var lastDaemonKeepAliveMs = 0L
 
     fun start(scope: CoroutineScope) {
         if (job?.isActive == true) return
@@ -82,7 +85,8 @@ object RootStatusRepo {
             append("echo \"S:\$(getenforce 2>/dev/null)\";")
             append("echo \"U:\$(id -u)\";")
             append("echo \"T:\$(cut -d. -f1 /proc/uptime 2>/dev/null)\";")
-            append("echo \"L:\$(grep -c dfselperm /proc/modules 2>/dev/null)\"")
+            append("echo \"L:\$(grep -c dfselperm /proc/modules 2>/dev/null)\";")
+            append("echo \"D:\$(cat /proc/[0-9]*/comm 2>/dev/null | grep -c '^SuMyOWW212$')\"")
         }
 
         var res = if (RootBridge.tcpDown) {
@@ -136,11 +140,14 @@ object RootStatusRepo {
                     if (line.length > 2 && line[1] == ':') line[0] to line.substring(2).trim() else null
                 }
                 .toMap()
+            val effectiveUid = if (rootReadyViaShell) "0" else (map['U'] ?: "")
+            val daemonRunning = (map['D']?.toIntOrNull() ?: 0) > 0
+            maybeKeepDaemonAlive(effectiveUid == "0", daemonRunning)
             RootStatus(
                 checking = false,
                 online = true,
                 permissive = map['S'].equals("Permissive", true),
-                uid = if (rootReadyViaShell) "0" else (map['U'] ?: ""),
+                uid = effectiveUid,
                 selinux = map['S'] ?: "",
                 model = map['M'] ?: "",
                 android = map['R'] ?: "",
@@ -150,11 +157,26 @@ object RootStatusRepo {
                 moduleLoaded = map['L'] == "1",
                 rshAlive = rshAlive,
                 rshPid = pid,
+                daemonRunning = daemonRunning,
                 transport = transport,
             )
         }
         _state.value = st
         return st
+    }
+
+    private fun maybeKeepDaemonAlive(ready: Boolean, daemonRunning: Boolean) {
+        if (!ready || daemonRunning) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastDaemonKeepAliveMs < 60_000L) return
+        lastDaemonKeepAliveMs = now
+        daemonKeepAliveScope.launch {
+            runCatching {
+                com.sumy.oww212.sumyApp?.let { ctx ->
+                    Escalation.deployDaemon(ctx)
+                }
+            }
+        }
     }
 
     fun humanUptime(sec: String): String {

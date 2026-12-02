@@ -239,6 +239,15 @@ fun CveRootDialog(
                         },
                         if (probe.granted) Color(0xFF36D167) else Color(0xFFF72727))
 
+                    Spacer(Modifier.height(6.dp))
+                    KvRow("守护进程",
+                        when {
+                            !status.online -> "未启动（未提权）"
+                            status.daemonRunning -> "运行中 · 已锁定页缓存"
+                            else -> "未运行"
+                        },
+                        if (status.daemonRunning) Color(0xFF36D167) else if (!status.online) Color(0xFF888888) else Color(0xFFF72727))
+
                     Spacer(Modifier.height(14.dp))
                     Text(
                         text = "该软件仅供 OPPOwatch3（OWW212）使用，请勿用于其他设备，强行使用可能导致系统损坏、资料丢失。",

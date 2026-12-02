@@ -102,7 +102,7 @@ object Escalation {
             return Result(false, "电量过低（$battPct%），提权过程可能中途断电，请先充电再试")
         }
         if (memAvail in 1 until 150_000) {
-            return Result(false, "可用内存不足（${memAvail / 1024}MB / 峰值约350MB），请重启手表后再试")
+            return Result(false, "可用内存不足（${memAvail / 1024}MB / 建议≥150MB），请先清理后台应用或重启手表后再试")
         }
 
         // 官方同款：上一次 h1 钩子还在 liblog.so 页缓存里时，重喷会发生
@@ -328,7 +328,7 @@ object Escalation {
      * 列表上，阻止 kswapd 回收 —— hook 寄生在页缓存里，被回收就会失效并导致 panic。
      * 不写任何文件、不碰 system 分区，进程被杀或重启后自动失效。
      */
-    private suspend fun deployDaemon(ctx: Context): Boolean {
+    internal suspend fun deployDaemon(ctx: Context): Boolean {
         return runCatching {
             // 1. 推可执行文件（shell 权限即可写 /data/local/tmp）
             val push = Shell.writeStream("/data/local/tmp/sumyd", ctx.assets.open("sumyd"), "755")
