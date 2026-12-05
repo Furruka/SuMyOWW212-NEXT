@@ -86,7 +86,7 @@ object RootStatusRepo {
             append("echo \"U:\$(id -u)\";")
             append("echo \"T:\$(cut -d. -f1 /proc/uptime 2>/dev/null)\";")
             append("echo \"L:\$(grep -c dfselperm /proc/modules 2>/dev/null)\";")
-            append("echo \"D:\$(cat /proc/[0-9]*/comm 2>/dev/null | grep -c '^SuMyOWW212$')\"")
+            append("echo \"D:\$(${DaemonDeployment.COUNT_COMMAND})\"")
         }
 
         var res = if (RootBridge.tcpDown) {
@@ -98,7 +98,9 @@ object RootStatusRepo {
         var transport = "tcp:${RootBridge.port}"
         var rootReadyViaShell = false
         // CVE rootshell 在 5565 返回 uid=2000；真正 root 状态在 .dfr/ready。
-        if (res.ok && res.out.lineSequence().any { it.trim() == "U:2000" } && Shell.hasAnyShell()) {
+        if (RootDeviceCheck.usesCveBootstrap() && res.ok &&
+            res.out.lineSequence().any { it.trim() == "U:2000" } && Shell.hasAnyShell()
+        ) {
             val verify = Shell.exec(
                 "cat ${RootBridge.READY} 2>/dev/null; echo __V__; " +
                     "p=\$(cat ${RootBridge.DIR}/pid 2>/dev/null); " +
@@ -165,6 +167,8 @@ object RootStatusRepo {
         return st
     }
 
+    // Recovery is triggered by foreground/manual refreshes, not a background watchdog.
+    // deployDaemon rechecks under its shared deployment lock before staging or starting.
     private fun maybeKeepDaemonAlive(ready: Boolean, daemonRunning: Boolean) {
         if (!ready || daemonRunning) return
         val now = android.os.SystemClock.elapsedRealtime()

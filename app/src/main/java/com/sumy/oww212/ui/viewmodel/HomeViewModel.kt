@@ -10,6 +10,7 @@ import com.sumy.oww212.root.CveBootstrap
 import com.sumy.oww212.root.Escalation
 import com.sumy.oww212.root.RebootGuard
 import com.sumy.oww212.root.RootStatusRepo
+import com.sumy.oww212.root.RootDeviceCheck
 import com.sumy.oww212.root.Shell
 import com.sumy.oww212.sumyApp
 import com.sumy.oww212.ui.component.EscalationUi
@@ -19,6 +20,7 @@ import com.sumy.oww212.ui.util.LatestVersionInfo
 import com.sumy.oww212.ui.util.checkNewVersion
 import com.sumy.oww212.ui.util.resolveDeviceName
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -52,6 +54,14 @@ class HomeViewModel : ViewModel() {
     private var lastUpdateAttemptMs: Long? = null
     private var updateRetryIntervalMs = UPDATE_SUCCESS_INTERVAL_MS
 
+    init {
+        viewModelScope.launch {
+            CveBootstrap.recoveryError.collect { message ->
+                if (message != null) _rootOperationUi.update { it.copy(errorMessage = message) }
+            }
+        }
+    }
+
     fun showRootMessage(message: String, showDialog: Boolean) {
         _rootOperationUi.value = RootOperationUiState(
             errorMessage = message.takeUnless { showDialog },
@@ -76,42 +86,69 @@ class HomeViewModel : ViewModel() {
         )
         val appContext = context.applicationContext
         viewModelScope.launch {
-            val preflight = withContext(Dispatchers.IO) {
-                when {
-                    RebootGuard.isRebootRequired(appContext) ->
-                        RootPreflight(message = "上次操作已提示需要重启；请先重启手表再提权。")
-                    CveBootstrap.canWriteSecureSettings(appContext) -> null
-                    !runCatching { Shell.available() }.getOrDefault(false) ->
-                        RootPreflight(
-                            message = "没有 Shizuku，也没有 CVE 权限。先执行一次：\nadb shell sh /data/local/tmp/start.sh\n然后回来点开始提权。",
-                        )
-                    !runCatching { Shell.hasPermission() }.getOrDefault(false) ->
-                        RootPreflight(
-                            message = "已向 Shizuku 申请授权；批准后请重新点击开始提权。",
-                            requestShizukuPermission = true,
-                        )
-                    else -> null
-                }
-            }
-            if (preflight != null) {
-                if (preflight.requestShizukuPermission) Shell.requestPermission(4321)
-                finishRootOperation(preflight.message, ok = false, showProgressDialog)
-                return@launch
-            }
-
-            val result = withContext(Dispatchers.IO) {
-                Escalation.run(appContext) { step ->
-                    val text = "(${step.step}/${step.total}) ${step.text}"
-                    _rootOperationUi.update {
-                        it.copy(
-                            progress = text,
-                            dialog = if (showProgressDialog) it.dialog.copy(visible = true, text = text) else it.dialog,
-                        )
+            try {
+                val preflight = withContext(Dispatchers.IO) {
+                    val recoveryError = CveBootstrap.recoverUnsafeSetting(appContext)
+                    val targetError = RootDeviceCheck.rejection()
+                    when {
+                        recoveryError != null -> RootPreflight(message = recoveryError)
+                        targetError != null -> RootPreflight(message = targetError)
+                        RebootGuard.isRebootRequired(appContext) ->
+                            RootPreflight(message = "上次操作已提示需要重启；请先重启手表再提权。")
+                        RootDeviceCheck.usesCveBootstrap() && CveBootstrap.canWriteSecureSettings(appContext) -> null
+                        !runCatching { Shell.available() }.getOrDefault(false) ->
+                            RootPreflight(message = run {
+                                CveBootstrap.exportStartScript(appContext)
+                                if (!RootDeviceCheck.usesCveBootstrap()) "OWW211 仅使用 Shizuku。请先启动 Shizuku，再回来授权并提权。"
+                                else "没有 Shizuku，也没有 CVE 权限。先执行：\nadb shell sh '${CveBootstrap.startScriptPath(appContext)}'\n然后回来点开始提权。"
+                            })
+                        !runCatching { Shell.hasPermission() }.getOrDefault(false) ->
+                            RootPreflight(
+                                message = "已向 Shizuku 申请授权；批准后请重新点击开始提权。",
+                                requestShizukuPermission = true,
+                            )
+                        else -> null
                     }
                 }
+                if (preflight != null) {
+                    if (preflight.requestShizukuPermission) Shell.requestPermission(4321)
+                    finishRootOperation(preflight.message, ok = false, showProgressDialog)
+                    return@launch
+                }
+
+                val result = withContext(Dispatchers.IO) {
+                    Escalation.run(appContext) { step ->
+                        val text = "(${step.step}/${step.total}) ${step.text}"
+                        _rootOperationUi.update {
+                            it.copy(
+                                progress = text,
+                                dialog = if (showProgressDialog) it.dialog.copy(visible = true, text = text) else it.dialog,
+                            )
+                        }
+                    }
+                }
+                finishRootOperation(result.message, result.ok, showProgressDialog)
+                RootStatusRepo.refresh()
+            } catch (cancelled: CancellationException) {
+                // Escalation's setting guard restores before cancellation is propagated here.
+                throw cancelled
+            } catch (_: Exception) {
+                val recoveryError = CveBootstrap.recoverUnsafeSetting(appContext)
+                finishRootOperation(
+                    recoveryError ?: "提权流程异常，已停止。请检查设备状态后再试。",
+                    ok = false,
+                    showProgressDialog,
+                )
+            } finally {
+                _rootOperationUi.update { state ->
+                    if (state.busy) state.copy(
+                        busy = false,
+                        progress = null,
+                        errorMessage = state.errorMessage ?: "操作已中止。",
+                        dialog = state.dialog.copy(done = true, ok = false),
+                    ) else state
+                }
             }
-            finishRootOperation(result.message, result.ok, showProgressDialog)
-            RootStatusRepo.refresh()
         }
     }
 

@@ -7,7 +7,13 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -21,12 +27,58 @@ import java.net.Socket
  *   1. 先清空 setting，制造“空 -> payload”的变化；
  *   2. 最多 3 轮：写 payload -> 等 5 秒 -> 10 次探测 5565/5555/5556；
  *   3. 每轮失败先清空 setting，再等 1.5 秒重新写；
- *   4. 无论成败最终清空 setting。
+ *   4. 无论成败、异常或取消，恢复原安全值并读回确认。
+ *
+ * Journal 只支持进程下次能够启动时恢复；它不能保证强杀或断电后的系统能自行开机。
  */
 object CveBootstrap {
     private const val HIDDEN = "hidden_api_blacklist_exemptions"
     private const val PORT = 5565
     private val PORTS = intArrayOf(5565, 5555, 5556)
+    private val activationMutex = Mutex()
+    @Volatile private var settingGuard: HiddenApiSettingsGuard? = null
+    private val _recoveryError = MutableStateFlow<String?>(null)
+    val recoveryError = _recoveryError.asStateFlow()
+
+    const val RECOVERY_COMMAND = "adb shell \"settings put global hidden_api_blacklist_exemptions ''\""
+    private const val RECOVERY_HELP =
+        "无法确认 hidden_api_blacklist_exemptions 已安全恢复，已阻止提权。请通过已授权的 ADB 执行：\n" +
+            RECOVERY_COMMAND + "\n再执行 adb shell settings get global hidden_api_blacklist_exemptions，确认输出为空后再执行 adb reboot。"
+
+    private fun guard(ctx: Context): HiddenApiSettingsGuard = settingGuard ?: synchronized(this) {
+        settingGuard ?: run {
+            val app = ctx.applicationContext
+            val prefs = app.createDeviceProtectedStorageContext()
+                .getSharedPreferences("cve_setting_recovery", Context.MODE_PRIVATE)
+            HiddenApiSettingsGuard(
+                store = object : HiddenApiSettingsGuard.Store {
+                    override fun read(): String? = Settings.Global.getString(app.contentResolver, HIDDEN)
+                    override fun write(value: String?): Boolean =
+                        Settings.Global.putString(app.contentResolver, HIDDEN, value)
+                },
+                journal = object : HiddenApiSettingsGuard.Journal {
+                    override fun load(): HiddenApiSettingsGuard.Baseline? =
+                        if (prefs.getBoolean("pending", false)) {
+                            HiddenApiSettingsGuard.Baseline(prefs.getString("baseline", null))
+                        } else null
+                    override fun save(baseline: HiddenApiSettingsGuard.Baseline): Boolean =
+                        prefs.edit().putString("baseline", baseline.value).putBoolean("pending", true).commit()
+                    override fun clear(): Boolean =
+                        prefs.edit().remove("baseline").remove("pending").commit()
+                },
+            ).also { settingGuard = it }
+        }
+    }
+
+    /** Available on unsupported devices too: a safety repair must precede the target gate. */
+    suspend fun recoverUnsafeSetting(ctx: Context): String? = withContext(NonCancellable + Dispatchers.IO) {
+        val safe = try {
+            guard(ctx).recover().safe
+        } catch (_: Exception) {
+            false
+        }
+        RECOVERY_HELP.takeUnless { safe }.also { _recoveryError.value = it }
+    }
 
     fun canWriteSecureSettings(ctx: Context): Boolean =
         ctx.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
@@ -54,10 +106,6 @@ object CveBootstrap {
         f.setExecutable(true, false)
         true
     }.getOrDefault(false)
-
-    private fun put(ctx: Context, value: String) {
-        runCatching { Settings.Global.putString(ctx.contentResolver, HIDDEN, value) }
-    }
 
     /** 真正验证 rootshell：连上后在 shell 里执行 id -u，必须返回 2000。 */
     private fun probeShell(): Boolean {
@@ -114,7 +162,14 @@ object CveBootstrap {
         append("android.app.ActivityThread\n")
     }
 
-    suspend fun activate(ctx: Context): String? = withContext(Dispatchers.IO) {
+    suspend fun activate(ctx: Context): String? = activationMutex.withLock { activateLocked(ctx) }
+
+    private suspend fun activateLocked(ctx: Context): String? = withContext(Dispatchers.IO) {
+        recoverUnsafeSetting(ctx)?.let { return@withContext it }
+        RootDeviceCheck.rejection()?.let { return@withContext it }
+        if (!RootDeviceCheck.usesCveBootstrap()) {
+            return@withContext "OWW211 仅使用 Shizuku，不执行 CVE 自举。请启动 Shizuku 并授权。"
+        }
         if (probeShell()) {
             RootBridge.resetTcp()
             return@withContext null
@@ -135,25 +190,34 @@ object CveBootstrap {
         }
         val payload = buildPayload(detach, rootshell)
 
-        // 先清空，保证第一轮是“空 -> payload”的变化，ContentObserver 才会转发。
-        put(ctx, "")
-        delay(1000)
-
-        var ok = false
-        repeat(3) { attempt ->
-            if (ok) return@repeat
-            put(ctx, payload)
-            delay(5000)
-            repeat(10) {
-                if (ok) return@repeat
-                if (probeShell()) ok = true else delay(1000)
+        val ok = try {
+            guard(ctx).withTemporarySetting { put ->
+                // Preserve the existing payload and timing; only guard its setting lifecycle.
+                put("")
+                delay(1000)
+                var found = false
+                repeat(3) outer@{
+                    if (found) return@outer
+                    put(payload)
+                    delay(5000)
+                    repeat(10) inner@{
+                        if (found) return@inner
+                        if (probeShell()) found = true else delay(1000)
+                    }
+                    if (!found) {
+                        put("")
+                        delay(1500)
+                    }
+                }
+                found
             }
-            if (!ok) {
-                put(ctx, "")
-                delay(1500)
-            }
+        } catch (cancelled: CancellationException) {
+            recoverUnsafeSetting(ctx)
+            throw cancelled
+        } catch (_: Exception) {
+            return@withContext recoverUnsafeSetting(ctx)
+                ?: "CVE 设置写入或校验失败，已恢复安全值并停止本次操作。"
         }
-        put(ctx, "")
         if (ok) {
             RootBridge.resetTcp()
             null

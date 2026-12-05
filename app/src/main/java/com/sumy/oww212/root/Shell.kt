@@ -60,7 +60,7 @@ object Shell {
     }
 
     /** CVE-2024-31317 拉起 uid2000 rootshell 后，不再依赖 Shizuku。 */
-    fun hasRootShell(): Boolean = CveBootstrap.isReady()
+    fun hasRootShell(): Boolean = RootDeviceCheck.usesCveBootstrap() && CveBootstrap.isReady()
 
     fun hasAnyShell(): Boolean = hasPermission() || hasRootShell()
 
@@ -69,11 +69,11 @@ object Shell {
 
     /** 已授权 WRITE_SECURE_SETTINGS 时，本轮强制走 CVE rootshell。 */
     fun preferCveShell() {
-        preferCve = true
+        preferCve = RootDeviceCheck.usesCveBootstrap()
         RootBridge.resetTcp()
     }
 
-    private fun shouldUseCve(): Boolean = preferCve && CveBootstrap.isReady()
+    private fun shouldUseCve(): Boolean = preferCve && hasRootShell()
 
     fun requestPermission(code: Int) {
         try {

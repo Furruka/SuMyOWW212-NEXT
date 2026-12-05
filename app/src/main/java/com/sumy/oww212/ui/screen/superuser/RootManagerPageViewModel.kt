@@ -61,23 +61,26 @@ class RootManagerPageViewModel : ViewModel() {
         val (cached, grants, permission) = withContext(Dispatchers.IO) {
             Triple(
                 RootManager.cachedApps(context),
-                RootManager.grantedUids(context),
+                runCatching { RootManager.grantedUids(context) }.onFailure {
+                    if (it is CancellationException) throw it
+                },
                 RootManager.hasPackageListPermission(context),
             )
         }
         _state.update {
             it.copy(
                 apps = RootManager.appsForDisplay(cached.orEmpty()),
-                granted = grants,
+                granted = grants.getOrDefault(emptySet()),
                 hydrated = true,
                 hasLoaded = cached != null,
                 loading = cached == null,
                 listPermission = permission,
-                selfGranted = Process.myUid() in grants,
+                selfGranted = Process.myUid() in grants.getOrDefault(emptySet()),
                 suReady = RootManager.isSuReadyCached(),
                 // 挂载/overlay 状态由 loadPage 的 probeOverlay 权威刷新；
                 // 初始化时不能拿 suReady 冒充，否则 UI 会短暂显示“已就绪”。
                 overlayReady = false,
+                overlayError = grants.exceptionOrNull()?.message.orEmpty(),
             )
         }
     }
@@ -207,30 +210,36 @@ class RootManagerPageViewModel : ViewModel() {
         _state.update { it.copy(granted = withPendingGrants(actual)) }
     }
 
-    fun setGranted(uid: Int, granted: Boolean) {
+    fun setGranted(uid: Int, packageName: String, granted: Boolean) {
         if (uid in pendingGrants) return
+        val previouslyGranted = uid in _state.value.granted
         pendingGrants = pendingGrants + (uid to granted)
         _state.update { it.copy(granted = withPendingGrants(it.granted)) }
         viewModelScope.launch {
             grantsMutex.withLock {
                 try {
                     val (synced, actual) = withContext(Dispatchers.IO) {
-                        RootManager.setGranted(context, uid, granted) to RootManager.grantedUids(context)
+                        RootManager.setGranted(context, uid, packageName, granted) to RootManager.grantedUids(context)
                     }
                     pendingGrants = pendingGrants - uid
                     _state.update {
                         it.copy(
                             granted = withPendingGrants(actual),
-                            overlayError = if (synced) it.overlayError else "授权同步失败；设备端状态未确认。",
+                            overlayError = if (synced) it.overlayError else RootManager.overlayError()
+                                .ifBlank { "授权同步失败；设备端状态未确认。" },
                         )
                     }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    val actual = withContext(Dispatchers.IO) { RootManager.grantedUids(context) }
                     pendingGrants = pendingGrants - uid
                     _state.update {
-                        it.copy(granted = withPendingGrants(actual), overlayError = "授权同步失败；设备端状态未确认。")
+                        val restored = it.granted.toMutableSet()
+                        if (previouslyGranted) restored.add(uid) else restored.remove(uid)
+                        it.copy(
+                            granted = withPendingGrants(restored),
+                            overlayError = error.message ?: "授权同步失败；设备端状态未确认。",
+                        )
                     }
                 }
             }

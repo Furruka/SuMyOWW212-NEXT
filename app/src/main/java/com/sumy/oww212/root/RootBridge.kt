@@ -43,6 +43,7 @@ object RootBridge {
         private set
 
     private var sock: Socket? = null
+    private var tcpRootVerified = false
     private var seq = 0
 
     /** A TCP shell is a single byte stream, so each request owns the socket until its marker arrives. */
@@ -84,7 +85,9 @@ object RootBridge {
     // ---------------------------------------------------------------- TCP
 
     private fun ensureOpen(): Socket {
-        sock?.let { if (!it.isClosed && it.isConnected) return it }
+        sock?.let {
+            if (!it.isClosed && it.isConnected && (!RootDeviceCheck.requiresRootTcp() || tcpRootVerified)) return it
+        }
         closeQuietly()
         var last: Exception? = null
         for (p in PORTS) {
@@ -98,6 +101,16 @@ object RootBridge {
                 s.getOutputStream().write("echo __SUMYBOOT__\$?\n".toByteArray())
                 s.getOutputStream().flush()
                 readUntil(s, "__SUMYBOOT__", 2500)
+                if (RootDeviceCheck.requiresRootTcp()) {
+                    // OWW211 must never fall back to a legacy uid2000 CVE service.
+                    s.getOutputStream().write("id -u; echo __SUMYUID__\$?\n".toByteArray())
+                    s.getOutputStream().flush()
+                    val identity = readUntil(s, "__SUMYUID__", 2500)
+                    if (!RootTargetPolicy.isRootTcpReply(identity)) {
+                        throw IllegalStateException("此机型禁止使用 uid2000 TCP 通道，请启动并授权 Shizuku")
+                    }
+                    tcpRootVerified = true
+                }
                 return s
             } catch (e: Exception) {
                 last = e
@@ -182,6 +195,7 @@ object RootBridge {
     fun closeQuietly() {
         try { sock?.close() } catch (_: Exception) {}
         sock = null
+        tcpRootVerified = false
     }
 
     // ---------------------------------------------------------------- 文件通道

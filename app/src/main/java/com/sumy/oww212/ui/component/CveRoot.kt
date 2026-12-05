@@ -250,7 +250,7 @@ fun CveRootDialog(
 
                     Spacer(Modifier.height(14.dp))
                     Text(
-                        text = "该软件仅供 OPPOwatch3（OWW212）使用，请勿用于其他设备，强行使用可能导致系统损坏、资料丢失。",
+                        text = "仅接受 OWW212 / OWW211 对应 A.142 固件。OWW212 可用 CVE，OWW211 仅用 Shizuku；机型分流不代表载荷已完成真机验证。",
                         fontSize = 11.sp,
                         color = colorScheme.onSurfaceVariantSummary,
                     )

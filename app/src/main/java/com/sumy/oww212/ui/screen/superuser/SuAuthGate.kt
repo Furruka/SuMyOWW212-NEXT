@@ -3,6 +3,7 @@ package com.sumy.oww212.ui.screen.superuser
 import android.content.Context
 import android.os.FileObserver
 import android.system.Os
+import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,9 +29,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import com.sumy.oww212.root.AppAuditStore
-import com.sumy.oww212.root.AppGrantStore
 import com.sumy.oww212.root.RootBridge
 import com.sumy.oww212.root.RootManager
+import com.sumy.oww212.root.SuRequestFiles
 import com.sumy.oww212.root.SuCallerPolicy
 import com.sumy.oww212.ui.LocalUiMode
 import com.sumy.oww212.ui.UiMode
@@ -39,7 +40,6 @@ import com.sumy.oww212.ui.component.dialog.AppWindowDialog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -66,32 +66,19 @@ fun SuAuthGate() {
     var request by remember { mutableStateOf<SuRequest?>(null) }
     val eventSignal = remember { Channel<Unit>(Channel.CONFLATED) }
 
-    // 使用 FileObserver 监听请求目录的创建/移动事件，实现近乎零延迟的授权弹窗
-    DisposableEffect(Unit) {
-        val reqDir = File(REQ_DIR_PATH)
-        if (!reqDir.exists()) {
-            runCatching { reqDir.mkdirs() }
-        }
-        val observer = object : FileObserver(REQ_DIR_PATH, CREATE or MOVED_TO or CLOSE_WRITE) {
-            override fun onEvent(event: Int, path: String?) {
-                if (path?.startsWith("req.") == true) {
-                    eventSignal.trySend(Unit)
-                }
-            }
-        }
-        runCatching { observer.startWatching() }
-
-        onDispose {
-            runCatching { observer.stopWatching() }
-        }
+    val watcher = remember(eventSignal) { SuRequestWatcher { eventSignal.trySend(Unit) } }
+    DisposableEffect(watcher) {
+        onDispose { watcher.close() }
     }
 
     LaunchedEffect(Unit) {
         while (isActive) {
             val req = withContext(Dispatchers.IO) {
+                // The root bootstrap can delete/recreate .dfr after this UI mounts.
+                watcher.refresh()
                 File(REQ_DIR_PATH).listFiles()
                     ?.asSequence()
-                    ?.filter { it.isFile && it.name.startsWith("req.") }
+                    ?.filter { it.isFile && SuRequestFiles.isPublished(it.name) }
                     ?.sortedBy { it.lastModified() }
                     ?.mapNotNull { file ->
                         val parts = runCatching { file.readText().trim().split("|") }.getOrNull()
@@ -137,9 +124,10 @@ fun SuAuthGate() {
             decided = true
             // 触觉反馈增强：确认操作时给轻微震动
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-            // 记录授权审计日志
-            AppAuditStore.record(ctx, req.uid, packageName, allow)
-            if (allow) grant(ctx, scope, req, packageName) else deny(ctx, scope, req)
+            if (allow) grant(ctx, scope, req, packageName) else {
+                AppAuditStore.record(ctx, req.uid, packageName, false)
+                deny(ctx, scope, req)
+            }
             if (uiMode != UiMode.Miuix) request = null
         }
 
@@ -209,8 +197,9 @@ private fun grant(ctx: Context, scope: CoroutineScope, req: SuRequest, packageNa
     scope.launch {
         withContext(Dispatchers.IO) {
             runCatching {
-                AppGrantStore.setGranted(ctx, req.uid, packageName, true)
-                if (RootManager.syncGrants(ctx)) {
+                val granted = RootManager.setGranted(ctx, req.uid, packageName, true)
+                AppAuditStore.record(ctx, req.uid, packageName, granted)
+                if (granted) {
                     RootBridge.execSmart("rm -f '" + req.requestPath + "'", 8000)
                 }
             }
@@ -224,5 +213,50 @@ private fun deny(ctx: Context, scope: CoroutineScope, req: SuRequest) {
         withContext(Dispatchers.IO) {
             runCatching { RootBridge.execSmart("rm -f '" + req.requestPath + "'", 8000) }
         }
+    }
+}
+
+/** Re-arm inotify after a missing directory appears or its inode is replaced. */
+private class SuRequestWatcher(private val signal: () -> Unit) {
+    private var observer: FileObserver? = null
+    private var identity: Pair<Long, Long>? = null
+    @Volatile private var invalidated = false
+    private var closed = false
+
+    @Synchronized
+    fun refresh() {
+        if (closed) return
+        val stat = runCatching { Os.stat(REQ_DIR_PATH) }.getOrNull()
+        val current = stat?.let { it.st_dev to it.st_ino }
+        if (current != null && current == identity && !invalidated) return
+        observer?.let { runCatching { it.stopWatching() } }
+        observer = null
+        identity = null
+        invalidated = false
+        if (current == null || !File(REQ_DIR_PATH).isDirectory) return
+        val next = object : FileObserver(REQ_DIR_PATH, MOVED_TO or CLOSE_WRITE or DELETE_SELF or MOVE_SELF) {
+            override fun onEvent(event: Int, path: String?) {
+                if (event and (DELETE_SELF or MOVE_SELF) != 0) {
+                    invalidated = true
+                    signal()
+                } else if (SuRequestFiles.isPublished(path)) {
+                    signal()
+                }
+            }
+        }
+        val started = runCatching { next.startWatching() }.onFailure {
+            Log.w("SuRequestWatcher", "Request watch unavailable; continuing polling", it)
+        }.isSuccess
+        if (!started) return
+        identity = current
+        observer = next
+    }
+
+    @Synchronized
+    fun close() {
+        closed = true
+        observer?.let { runCatching { it.stopWatching() } }
+        observer = null
+        identity = null
     }
 }

@@ -86,6 +86,22 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun updateProxySurvivesRecreationAndRefresh() {
+        val repository = MemorySettingsRepository()
+        val viewModel = SettingsViewModel(repository)
+        val proxy = "https://ghproxy.net/"
+        viewModel.setUpdateProxy(proxy)
+        assertEquals(proxy, repository.updateProxy)
+        assertEquals(proxy, viewModel.uiState.value.updateProxy)
+
+        val restored = SettingsViewModel(repository)
+        assertEquals(proxy, restored.uiState.value.updateProxy)
+        repository.updateProxy = ""
+        restored.refresh()
+        assertEquals("", restored.uiState.value.updateProxy)
+    }
+
+    @Test
     fun invalidPagerModesAreClampedBeforePersistence() {
         val repository = MemorySettingsRepository()
         val viewModel = SettingsViewModel(repository)
@@ -102,6 +118,7 @@ private class MemorySettingsRepository : SettingsRepository {
     private val defaults = SettingsUiState()
     override var uiMode = defaults.uiMode
     override var checkUpdate = defaults.checkUpdate
+    override var updateProxy = defaults.updateProxy
     override var themeMode = defaults.themeMode
     override var miuixMonet = defaults.miuixMonet
     override var keyColor = defaults.keyColor

@@ -259,7 +259,7 @@ fun RootManagerPager(
                                     uiMode = uiMode,
                                     onCheckedChange = { checked ->
                                         haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
-                                        pageViewModel.setGranted(app.uid, checked)
+                                        pageViewModel.setGranted(app.uid, app.packageName, checked)
                                     },
                                 )
                             }

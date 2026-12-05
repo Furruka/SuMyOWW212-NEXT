@@ -2,9 +2,12 @@ package com.sumy.oww212.root
 
 import android.content.Context
 import android.util.Base64
+import android.util.Log
+import android.os.Build
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -34,35 +37,42 @@ object Escalation {
 
     /** 提权成功后的收尾部署专用后台协程，不占用主线程、也不阻塞提权结果返回。 */
     private val deployScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val daemonDeployment = DaemonDeployment()
 
     suspend fun run(ctx: Context, progress: (Progress) -> Unit): Result {
         suspend fun step(n: Int, text: String) = progress(Progress(n, TOTAL, text))
+
+        // Recovery must also work on unsupported devices; target checks apply before new writes.
+        CveBootstrap.recoverUnsafeSetting(ctx)?.let { return Result(false, it) }
+        RootDeviceCheck.rejection()?.let { return Result(false, it) }
 
         if (RebootGuard.isRebootRequired(ctx)) {
             return Result(false, "上次已提示需要重启；请先重启手表，再点击提权。")
         }
 
-        // 0. 有 WRITE_SECURE_SETTINGS 就先走 CVE，不再依赖 Shizuku；
-        //    没有权限但有 Shizuku 则走 Shizuku，并在提权成功后补授权。
-        val cveAllowed = CveBootstrap.canWriteSecureSettings(ctx)
+        // OWW212 may bootstrap through CVE; OWW211 must use Shizuku even if WSS was granted.
+        val cveAllowed = RootDeviceCheck.usesCveBootstrap() && CveBootstrap.canWriteSecureSettings(ctx)
         if (cveAllowed) {
             step(1, "CVE Shell")
             CveBootstrap.exportStartScript(ctx)
             val err = CveBootstrap.activate(ctx)
             if (err == null) {
                 Shell.preferCveShell()
+            } else if (CveBootstrap.recoveryError.value != null) {
+                return Result(false, err)
             } else if (!Shell.hasAnyShell()) {
                 RebootGuard.markRebootRequired(ctx)
                 return Result(
                     false,
-                    err + "\n\n可尝试：adb shell sh /data/local/tmp/start.sh",
+                    err + "\n\n激活脚本：adb shell sh '${CveBootstrap.startScriptPath(ctx)}'",
                 )
             }
         } else if (!Shell.hasAnyShell()) {
             CveBootstrap.exportStartScript(ctx)
             return Result(
                 false,
-                "缺少 WRITE_SECURE_SETTINGS，无法走 CVE；请先执行一次：\nadb shell sh /data/local/tmp/start.sh",
+                if (!RootDeviceCheck.usesCveBootstrap()) "OWW211 仅使用 Shizuku。请先启动 Shizuku 并授权本应用。"
+                else "缺少 WRITE_SECURE_SETTINGS，且没有可用 Shell。请先执行：\nadb shell sh '${CveBootstrap.startScriptPath(ctx)}'",
             )
         }
 
@@ -87,12 +97,8 @@ object Escalation {
         val moduleCount = preValue("__MOD__")
         val battery = preValue("__BATT__")
         val memAvail = preValue("__MEM__").toIntOrNull() ?: 0
-        if (!fw.contains("OWW212_11_A.142") && !fw.contains("OWW211_11_A.142")) {
-            return Result(false, "固件不是 A.142（当前：${fw.ifBlank { "?" }}），载荷偏移不匹配")
-        }
-        if (!kernel.contains("5.4.134-perf-00522")) {
-            return Result(false, "内核版本不匹配，拒绝写入（会把表写坏）")
-        }
+        RootTargetPolicy.rejection(Build.MODEL.orEmpty(), fw, kernel, Build.VERSION.SDK_INT)
+            ?.let { return Result(false, it) }
         if (enf == "Permissive" && moduleCount != "0") {
             RebootGuard.markRebootRequired(ctx)
             return Result(false, "已有生效的载荷（Permissive + dfselperm）。重复写入会破坏正在执行的钩子，请先重启手表")
@@ -247,7 +253,7 @@ object Escalation {
         val liveUid0 = true
         return if (liveUid0) {
             // 这次若是 Shizuku 提权，顺手把下一次需要的 WRITE_SECURE_SETTINGS 补上。
-            if (!CveBootstrap.canWriteSecureSettings(ctx)) {
+            if (RootDeviceCheck.usesCveBootstrap() && !CveBootstrap.canWriteSecureSettings(ctx)) {
                 Shell.exec("pm grant ${ctx.packageName} android.permission.WRITE_SECURE_SETTINGS")
             }
             // 优化中：立刻部署守护进程，把 hook 所在的页缓存页 mlock 住。
@@ -329,35 +335,49 @@ object Escalation {
      * 不写任何文件、不碰 system 分区，进程被杀或重启后自动失效。
      */
     internal suspend fun deployDaemon(ctx: Context): Boolean {
-        return runCatching {
-            // 1. 推可执行文件（shell 权限即可写 /data/local/tmp）
-            val push = Shell.writeStream("/data/local/tmp/sumyd", ctx.assets.open("sumyd"), "755")
-            if (!push.ok) return@runCatching false
-            // 2. 杀旧实例 → 以 root 重新启动 → 验证进程真的在跑
-            // 注意 1：用 pkill -9 -x 按进程名精确杀。不能写 pkill -f <路径>——
-            //   r.sh 的 `sh -c` 命令行里含这个路径字符串，会把自己一起杀掉导致后续命令不执行。
-            // 注意 2：必须读 /proc/*/comm 而不是 ps 的 NAME 列——Android 的 ps 显示的
-            //   是 argv[0]（sumyd），而 prctl(PR_SET_NAME) 设的 comm 才是 SuMyOWW212。
-            val cmd = "chmod 755 /data/local/tmp/sumyd; " +
-                "pkill -9 -x SuMyOWW212 2>/dev/null; sleep 1; " +
-                "cd /data/local/tmp && setsid nohup ./sumyd >/dev/null 2>&1 & " +
-                "sleep 2; echo DAEMON_$(cat /proc/[0-9]*/comm 2>/dev/null | grep -c '^SuMyOWW212$')"
-            val r = RootBridge.execRoot(cmd, 20_000)
-            Regex("DAEMON_(\\d+)").find(r.out)?.groupValues?.get(1)?.toIntOrNull()
-                ?.let { it > 0 } ?: false
-        }.getOrDefault(false)
+        if (CveBootstrap.recoverUnsafeSetting(ctx) != null || RootDeviceCheck.rejection() != null) return false
+        suspend fun probe(): Boolean? {
+            val result = RootBridge.execRoot(DaemonDeployment.PROBE_COMMAND, 8_000)
+            if (!result.ok || result.code != 0 || result.resultUnknown) return null
+            return DaemonDeployment.runningFromOutput(result.out)
+        }
+        return try {
+            daemonDeployment.ensureRunning(
+                probe = ::probe,
+                stage = {
+                    Shell.writeStream("/data/local/tmp/sumyd", ctx.assets.open("sumyd"), "755").ok
+                },
+                start = {
+                    // Never kill an existing instance: doing so releases its locked hook pages.
+                    val cmd = "chmod 755 /data/local/tmp/sumyd; " +
+                        "(cd /data/local/tmp && setsid nohup ./sumyd </dev/null >/dev/null 2>&1 &); " +
+                        "sleep 2; " + DaemonDeployment.PROBE_COMMAND
+                    val result = RootBridge.execRoot(cmd, 20_000)
+                    result.ok && result.code == 0 && !result.resultUnknown &&
+                        DaemonDeployment.runningFromOutput(result.out) == true
+                },
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
     }
 
-    /** 提权成功后部署 su 脚本和授权名单，让第三方应用（如 MT管理器）能通过 su 用 root。 */
-    private suspend fun deploySu(ctx: Context) {
-        runCatching {
-            val su = Base64.encodeToString(ctx.assets.open("su").readBytes(), Base64.NO_WRAP)
-            val uids = AppGrantStore.grantedUids(ctx).joinToString("\n")
-            val cmd = "mkdir -p /data/local/tmp/.sumy; chmod 777 /data/local/tmp/.sumy; " +
-                "echo '$su' | base64 -d > /data/local/tmp/su; chmod 755 /data/local/tmp/su; " +
-                "echo '$uids' > /data/local/tmp/.sumy/grants; chmod 644 /data/local/tmp/.sumy/grants"
-            RootBridge.execRoot(cmd, 15_000)
+    /** su 的后台部署复用授权管理器的锁和校验；失败不等于已经建立的 root 通道失败。 */
+    private suspend fun deploySu(ctx: Context): Boolean {
+        val ready = try {
+            RootManager.ensureSu(ctx, forceRecheck = true)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
         }
+        if (!ready) {
+            Log.w("Escalation", "Root 通道已建立，但 su 部署或授权同步未确认，请在超级用户页重试。" +
+                RootManager.overlayError())
+        }
+        return ready
     }
 
     /**

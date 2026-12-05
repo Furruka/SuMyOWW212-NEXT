@@ -5,30 +5,7 @@ import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
 
-/**
- * 超级用户授权记录。
- * 绑定 UID 与包名，防止应用卸载后 UID 被新应用复用导致意外继承 Root 权限。
- */
-data class GrantRecord(
-    val uid: Int,
-    val packageName: String,
-    val grantedAt: Long = System.currentTimeMillis(),
-)
-
-/**
- * 授权审计日志记录。
- */
-data class AuditRecord(
-    val id: Long,
-    val timestamp: Long,
-    val uid: Int,
-    val packageName: String,
-    val allowed: Boolean,
-)
-
-/**
- * 超级用户授权表：记录哪些应用的 uid 和包名被允许通过 su 通道拿到 root。
- */
+/** Persistence only. RootManager/GrantCoordinator owns validation and transactions. */
 object AppGrantStore {
 
     private const val PREFS = "superuser"
@@ -38,9 +15,9 @@ object AppGrantStore {
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /** 读取所有授权记录，并自动从旧版本格式迁移 */
+    /** Read records without mutating policy; migration is committed by the coordinator. */
     @Synchronized
-    fun grantRecords(ctx: Context): List<GrantRecord> {
+    internal fun grantRecords(ctx: Context): List<GrantRecord> {
         val p = prefs(ctx)
         val json = p.getString(KEY_RECORDS_V2, null)
         if (json != null) {
@@ -48,16 +25,15 @@ object AppGrantStore {
                 val array = JSONArray(json)
                 buildList {
                     for (i in 0 until array.length()) {
-                        val obj = array.optJSONObject(i) ?: continue
-                        val uid = obj.optInt("uid", -1)
-                        val pkg = obj.optString("packageName")
+                        val obj = array.getJSONObject(i)
+                        val uid = obj.getInt("uid")
+                        val pkg = obj.getString("packageName")
                         val time = obj.optLong("grantedAt", System.currentTimeMillis())
-                        if (uid >= 0 && pkg.isNotBlank()) {
-                            add(GrantRecord(uid, pkg, time))
-                        }
+                        require(uid >= 0 && pkg.isNotBlank())
+                        add(GrantRecord(uid, pkg, time))
                     }
                 }
-            }.getOrDefault(emptyList())
+            }.getOrElse { throw GrantSyncException("授权记录无法读取；未覆盖原有记录。") }
             return records
         }
 
@@ -69,21 +45,26 @@ object AppGrantStore {
 
         if (legacyUids.isEmpty()) return emptyList()
 
+        if (!RootManager.hasPackageListPermission(ctx) &&
+            legacyUids.any { it != SuCallerPolicy.SHELL_UID && it != android.os.Process.myUid() }) {
+            throw GrantSyncException("无法迁移授权记录；请先恢复应用列表权限。")
+        }
         val pm = ctx.packageManager
-        val migrated = legacyUids.mapNotNull { uid ->
+        val migrated = legacyUids.map { uid ->
             val pkg = if (uid == SuCallerPolicy.SHELL_UID) {
                 SuCallerPolicy.SHELL_PACKAGE
             } else {
-                runCatching { pm.getPackagesForUid(uid)?.firstOrNull() }.getOrNull()
+                pm.getPackagesForUid(uid)?.firstOrNull()
             }
-            if (pkg != null) GrantRecord(uid, pkg) else null
+            // Retain an invalid sentinel until the coordinator acknowledges its
+            // device-side removal; reading legacy preferences must not erase it.
+            GrantRecord(uid, pkg.orEmpty())
         }
-        saveRecords(ctx, migrated)
         return migrated
     }
 
     @Synchronized
-    private fun saveRecords(ctx: Context, records: List<GrantRecord>) {
+    internal fun saveRecords(ctx: Context, records: List<GrantRecord>): Boolean {
         val array = JSONArray()
         records.forEach { r ->
             array.put(
@@ -94,81 +75,12 @@ object AppGrantStore {
             )
         }
         val uidsSet = records.map { it.uid.toString() }.toSet()
-        prefs(ctx).edit()
+        return prefs(ctx).edit()
             .putString(KEY_RECORDS_V2, array.toString())
             .putStringSet(KEY_UIDS, uidsSet)
-            .apply()
+            .commit()
     }
 
-    /**
-     * 校验并清理已失效的授权（例如应用已卸载或 UID 被不同应用复用）。
-     * 返回当前有效的 UID 集合。
-     */
-    @Synchronized
-    fun validateAndCleanGrants(ctx: Context): Set<Int> {
-        val current = grantRecords(ctx)
-        val pm = ctx.packageManager
-        val valid = mutableListOf<GrantRecord>()
-        var changed = false
-
-        for (record in current) {
-            if (record.uid == SuCallerPolicy.SHELL_UID) {
-                valid.add(record)
-                continue
-            }
-            val packages = runCatching { pm.getPackagesForUid(record.uid)?.toList().orEmpty() }
-                .getOrDefault(emptyList())
-            if (record.packageName in packages) {
-                valid.add(record)
-            } else {
-                changed = true
-            }
-        }
-
-        if (changed) {
-            saveRecords(ctx, valid)
-        }
-        return valid.map { it.uid }.toSet()
-    }
-
-    /** 已授权的 uid 集合（包含包名有效性检查）。 */
-    fun grantedUids(ctx: Context): Set<Int> = validateAndCleanGrants(ctx)
-
-    fun isGranted(ctx: Context, uid: Int): Boolean = uid in grantedUids(ctx)
-
-    fun setGranted(ctx: Context, uid: Int, granted: Boolean) {
-        val pm = ctx.packageManager
-        val pkg = if (uid == SuCallerPolicy.SHELL_UID) {
-            SuCallerPolicy.SHELL_PACKAGE
-        } else {
-            runCatching { pm.getPackagesForUid(uid)?.firstOrNull() }.getOrNull() ?: "uid:$uid"
-        }
-        setGranted(ctx, uid, pkg, granted)
-    }
-
-    @Synchronized
-    fun setGranted(ctx: Context, uid: Int, packageName: String, granted: Boolean) {
-        val records = grantRecords(ctx).toMutableList()
-        records.removeAll { it.uid == uid }
-        if (granted) {
-            records.add(GrantRecord(uid, packageName, System.currentTimeMillis()))
-        }
-        saveRecords(ctx, records)
-    }
-
-    @Synchronized
-    fun replaceGrants(ctx: Context, uids: Set<Int>) {
-        val pm = ctx.packageManager
-        val records = uids.map { uid ->
-            val pkg = if (uid == SuCallerPolicy.SHELL_UID) {
-                SuCallerPolicy.SHELL_PACKAGE
-            } else {
-                runCatching { pm.getPackagesForUid(uid)?.firstOrNull() }.getOrNull() ?: "uid:$uid"
-            }
-            GrantRecord(uid, pkg)
-        }
-        saveRecords(ctx, records)
-    }
 }
 
 /**

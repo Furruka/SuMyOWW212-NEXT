@@ -16,15 +16,36 @@ The application provides:
 - Local release-note rendering and GitHub Releases update checks.
 - Explicit support boundaries for the permissions required by the workflow.
 
-A reboot clears the temporary state. The project is not intended for Google Play distribution because it uses device-management and privileged permissions that require an out-of-band installation and activation process.
+A reboot clears the temporary ROOT runtime state, but does not automatically reset persisted global settings. The project is not intended for Google Play distribution because it uses device-management and privileged permissions that require an out-of-band installation and activation process.
 
 ## Supported target
 
-- Device: OPPO Watch 3, model OWW212.
-- Android: 11-based firmware validated by the project checks.
-- Kernel: 5.4.134 family, with the exact build checked at runtime.
+- OWW212 (Watch 3): CVE bootstrap, with Shizuku available when CVE permission is absent.
+- OWW211 (Watch 3 Pro): Shizuku only; no CVE setting injection or uid2000 TCP fallback.
+- Android 11, the matching `<model>_11_A.142` firmware, and kernel build `5.4.134-perf-00522`.
+
+Transport selection is not proof of payload compatibility. The OWW211 Shizuku path still requires
+real-device validation on the matching firmware.
 
 Do not run the application on another device or firmware. The payload assets are not generic Android root tools.
+
+## Boot-animation recovery
+
+A failed legacy CVE attempt can leave `hidden_api_blacklist_exemptions` behind and prevent normal
+Zygote process startup. If ADB remains online, this computer is authorized, and the value is confirmed
+to be residue from this workflow, clear it and verify before rebooting:
+
+```sh
+adb shell "settings put global hidden_api_blacklist_exemptions ''"
+adb shell settings get global hidden_api_blacklist_exemptions
+# Only reboot after the read-back is empty:
+adb reboot
+```
+
+The guarded workflow backs up the original value and restores it on success, failure, or cancellation;
+an unconfirmed restoration blocks further escalation. Process death or power loss can still interrupt
+cleanup. Updating the APK cannot replace ADB recovery on a watch that can no longer start the app.
+See [recovery instructions](docs/RECOVERY.md) for conditions and limitations.
 
 ## Build
 

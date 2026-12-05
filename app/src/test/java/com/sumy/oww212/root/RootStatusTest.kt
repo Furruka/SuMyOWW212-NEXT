@@ -20,7 +20,7 @@ class RootStatusTest {
     fun shortKernelFormatting() {
         assertEquals("—", RootStatusRepo.shortKernel(""))
         assertEquals("5.4.134-00522", RootStatusRepo.shortKernel("5.4.134-perf-00522"))
-        assertEquals("5.4.134", RootStatusRepo.shortKernel("5.4.134-perf-00522-g123456"))
+        assertEquals("5.4.134-00522", RootStatusRepo.shortKernel("5.4.134-perf-00522-g123456"))
         assertEquals("5.4.134", RootStatusRepo.shortKernel("5.4.134-gabcdef"))
         assertEquals("custom-kernel", RootStatusRepo.shortKernel("custom-kernel"))
     }

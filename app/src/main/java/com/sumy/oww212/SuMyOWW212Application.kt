@@ -11,6 +11,11 @@ import okhttp3.OkHttpClient
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.File
 import java.util.Locale
+import com.sumy.oww212.root.CveBootstrap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 lateinit var sumyApp: SuMyOWW212Application
 
@@ -39,6 +44,7 @@ class SuMyOWW212Application : Application(), ViewModelStoreOwner {
             }.build()
     }
     private val appViewModelStore by lazy { ViewModelStore() }
+    private val safetyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private fun isUserUnlocked(): Boolean =
         getSystemService(UserManager::class.java)?.isUserUnlocked == true
@@ -47,6 +53,8 @@ class SuMyOWW212Application : Application(), ViewModelStoreOwner {
         super.onCreate()
         sumyApp = this
         com.sumy.oww212.root.Shell.init(this)
+        // Device-protected journal recovery must not depend on the user already being unlocked.
+        safetyScope.launch { CveBootstrap.recoverUnsafeSetting(this@SuMyOWW212Application) }
 
         if (!isUserUnlocked()) {
             return

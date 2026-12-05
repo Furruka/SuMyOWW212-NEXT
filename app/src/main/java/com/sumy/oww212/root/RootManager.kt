@@ -14,6 +14,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -65,7 +66,7 @@ object RootManager {
     private const val XBIN = "/system/xbin"
     private const val XBIN_BACKUP = "/data/local/ovl/dhdutil"
     private val deployLock = Mutex()
-    private val grantLock = Mutex()
+    private val grantCoordinator = GrantCoordinator()
     private val labelResolveLock = Mutex()
     @Volatile private var lastOverlayFailure = ""
     @Volatile private var suReadyInProcess = false
@@ -239,7 +240,6 @@ object RootManager {
             return@withContext ready
         }
         val b64 = Base64.encodeToString(suBytes, Base64.NO_WRAP)
-        val uids = AppGrantStore.grantedUids(ctx).joinToString("\n")
         val cmd = buildString {
             append("mkdir -p " + DIR + " " + RootBridge.DIR + "/requests; ")
             append("chown 0:0 " + DIR + " && chmod 755 " + DIR + " && ")
@@ -247,7 +247,7 @@ object RootManager {
             append("su_tmp=\$(mktemp /data/local/tmp/.sumy-su.XXXXXXXX) && ")
             append("echo '" + b64 + "' | base64 -d > \"\$su_tmp\" && chown 0:0 \"\$su_tmp\" && chmod 755 \"\$su_tmp\" && ")
             append("test -s \"\$su_tmp\" && mv -f \"\$su_tmp\" " + SU + " && test -x " + SU + " && ")
-            append("printf '%s\\n' '" + uids + "' > " + GRANTS + ".tmp && chown 0:0 " + GRANTS + ".tmp && chmod 644 " + GRANTS + ".tmp && mv " + GRANTS + ".tmp " + GRANTS + " && echo __SU_WRITTEN__")
+            append("echo __SU_WRITTEN__")
         }
         val r = RootBridge.execRoot(cmd, 20_000)
         if (!r.ok || !r.out.contains("__SU_WRITTEN__")) return@withContext false
@@ -319,67 +319,73 @@ object RootManager {
         }
     }
 
-    suspend fun syncGrants(ctx: Context): Boolean = grantLock.withLock { withContext(Dispatchers.IO) {
-        syncGrants(ctx, AppGrantStore.grantedUids(ctx))
-    } }
+    private fun grantBackend(ctx: Context): GrantBackend = object : GrantBackend {
+        override fun readRecords(): List<GrantRecord> = AppGrantStore.grantRecords(ctx)
 
-    private suspend fun syncGrants(ctx: Context, granted: Set<Int>): Boolean = withContext(Dispatchers.IO) {
-        val uids = granted.joinToString("\n")
-        val r = RootBridge.execRoot(
-            "mkdir -p " + DIR + " " + RootBridge.DIR + "/requests && chown 0:0 " + DIR + " && chmod 755 " + DIR + " && chmod 1777 " + RootBridge.DIR + "/requests && " +
-                "printf '%s\\n' '" + uids + "' > " + GRANTS + ".tmp && chown 0:0 " + GRANTS + ".tmp && chmod 644 " + GRANTS + ".tmp && mv " + GRANTS + ".tmp " + GRANTS + " && echo __GRANTS_OK__",
-            8_000,
-        )
-        r.ok && r.out.contains("__GRANTS_OK__")
+        override fun packagesForUid(uid: Int): Set<String> {
+            if (uid != Process.myUid() && !hasPackageListPermission(ctx)) {
+                throw GrantSyncException("无法验证授权应用身份；请先恢复应用列表权限。")
+            }
+            return ctx.packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
+        }
+
+        override suspend fun writeDeviceGrants(records: List<GrantRecord>): Boolean =
+            syncDeviceGrants(records.mapTo(linkedSetOf()) { it.uid })
+
+        override fun saveRecords(records: List<GrantRecord>): Boolean = AppGrantStore.saveRecords(ctx, records)
     }
 
-    suspend fun setGranted(ctx: Context, uid: Int, granted: Boolean): Boolean = grantLock.withLock { withContext(Dispatchers.IO) {
-        val target = AppGrantStore.grantedUids(ctx).toMutableSet()
-        if (granted) target.add(uid) else target.remove(uid)
-        if (!syncGrants(ctx, target)) return@withContext false
-        AppGrantStore.replaceGrants(ctx, target)
-        true
-    } }
+    suspend fun syncGrants(ctx: Context): Boolean = withContext(Dispatchers.IO) {
+        try {
+            grantCoordinator.synchronize(grantBackend(ctx))
+            true
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            lastOverlayFailure = error.message ?: "授权同步失败；设备端状态未确认。"
+            false
+        }
+    }
 
-    fun grantedUids(ctx: Context): Set<Int> = AppGrantStore.grantedUids(ctx)
+    private suspend fun syncDeviceGrants(granted: Set<Int>): Boolean {
+        val uids = granted.joinToString("\n")
+        val r = RootBridge.execRoot(
+            "[ ! -L " + DIR + " ] && mkdir -p " + DIR + " " + RootBridge.DIR + "/requests && " +
+                "chown 0:0 " + DIR + " && chmod 755 " + DIR + " && " +
+                "[ ! -L " + RootBridge.DIR + "/requests ] && chmod 1777 " + RootBridge.DIR + "/requests && " +
+                "grant_tmp=\$(mktemp " + DIR + "/.grants.XXXXXXXX) && " +
+                "printf '%s\\n' '" + uids + "' > \"\$grant_tmp\" && " +
+                "chown 0:0 \"\$grant_tmp\" && chmod 644 \"\$grant_tmp\" && " +
+                "mv -f \"\$grant_tmp\" " + GRANTS + " && echo __GRANTS_OK__",
+            8_000,
+        )
+        return r.ok && r.code == 0 && r.out.contains("__GRANTS_OK__")
+    }
 
-    /**
-     * The manager needs its own UID in the device-side grants file before it
-     * opens the app list. Check that authoritative file on every entry instead
-     * of trusting a possibly stale local preference.
-     */
+    suspend fun setGranted(ctx: Context, uid: Int, packageName: String, granted: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val accepted = grantCoordinator.setGranted(grantBackend(ctx), uid, packageName, granted)
+                if (!accepted) lastOverlayFailure = "应用身份已变化，未授予 Root 权限。"
+                accepted
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                lastOverlayFailure = error.message ?: "授权同步失败；设备端状态未确认。"
+                false
+            }
+        }
+
+    /** A cleanup is visible to callers only after the device acknowledges it. */
+    suspend fun grantedUids(ctx: Context): Set<Int> = withContext(Dispatchers.IO) {
+        grantCoordinator.snapshot(grantBackend(ctx))
+    }
+
+    /** Always reconcile all remembered identities, even when self is already granted. */
     suspend fun ensureSelfGranted(ctx: Context): Boolean {
         val uid = Process.myUid()
         if (uid < 10000) return true
-
-        return grantLock.withLock { withContext(Dispatchers.IO) {
-            val check = RootBridge.execRoot(
-                "if [ ! -e " + GRANTS + " ]; then echo __GRANTS_MISSING__; " +
-                    "elif [ ! -r " + GRANTS + " ]; then echo __GRANTS_UNREADABLE__; " +
-                    "else grep -Fxq '" + uid + "' " + GRANTS + "; result=\$?; " +
-                    "if [ \"\$result\" = 0 ]; then echo __SELF_GRANTED__; " +
-                    "elif [ \"\$result\" = 1 ]; then echo __SELF_MISSING__; " +
-                    "else echo __GRANTS_CHECK_FAILED__; fi; fi",
-                8_000,
-            )
-            if (!check.ok) return@withContext false
-
-            val local = AppGrantStore.grantedUids(ctx)
-            when {
-                check.out.contains("__SELF_GRANTED__") -> {
-                    if (uid !in local) AppGrantStore.replaceGrants(ctx, local + uid)
-                    true
-                }
-                check.out.contains("__SELF_MISSING__") ||
-                    check.out.contains("__GRANTS_MISSING__") -> {
-                    val target = local + uid
-                    if (!syncGrants(ctx, target)) return@withContext false
-                    AppGrantStore.replaceGrants(ctx, target)
-                    true
-                }
-                else -> false
-            }
-        } }
+        return setGranted(ctx, uid, ctx.packageName, true)
     }
 
     suspend fun loadAppsWithFallback(ctx: Context, forceRefresh: Boolean = false): List<ManagedApp> {
@@ -655,6 +661,6 @@ object RootManager {
         return "su=" + (root.ok && root.out.contains("__SU_OK__")) +
             " overlay=" + isOverlayReady() +
             " rootChannel=" + (root.ok && uid) +
-            " grants=" + AppGrantStore.grantedUids(ctx).size
+            " grants=" + grantedUids(ctx).size
     }
 }
